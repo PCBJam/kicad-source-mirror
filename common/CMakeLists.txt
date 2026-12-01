@@ -919,6 +919,11 @@ if( NOT EMSCRIPTEN )
     )
 endif()
 
+# pcbjam: what TOOL_MANAGER::processEvent hands over (read-only gate, editor events)
+list( APPEND COMMON_SRCS
+    pcbjam_tool_dispatch.cpp
+)
+
 # WASM: cross-probe goes to the web shell (BroadcastChannel between tabs), not localhost sockets
 if( EMSCRIPTEN )
     list( REMOVE_ITEM COMMON_SRCS eda_dde.cpp )

@@ -39,10 +39,7 @@
 
 #include <math/vector2wx.h>
 
-#ifdef __EMSCRIPTEN__
-#include <pcbjam_editor_events.h>
-#endif
-#include <pcbjam_read_only.h>
+#include <pcbjam_tool_dispatch.h>
 #include <view/view.h>
 #include <view/view_controls.h>
 #include <eda_base_frame.h>
@@ -1209,69 +1206,16 @@ bool TOOL_MANAGER::processEvent( const TOOL_EVENT& aEvent )
 {
     wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER::processEvent - %s" ), aEvent.Format() );
 
-    // pcbjam WASM addition (read-only-viewer): every action execution funnels
-    // through here — hotkeys re-enter as TA_ACTION via DispatchHotKey/RunHotKey,
-    // menus dispatch through ACTION_MENU::OnMenuEvent → ProcessEvent, and direct
-    // RunAction calls (e.g. the selection tools' drag-to-move) land here via
-    // doRunAction. In read-only mode swallow everything but the view-only
-    // allowlist; raw key/mouse events (non-TC_COMMAND) pass through untouched.
-    const bool pcbjamIsAction = aEvent.Category() == TC_COMMAND
-                                && ( aEvent.Action() == TA_ACTION || aEvent.Action() == TA_ACTIVATE
-                                     || aEvent.Action() == TA_REACTIVATE );
+    // pcbjam addition: the read-only gate, and what the page hears of actions and key
+    // presses, are in pcbjam_tool_dispatch.{h,cpp}. A swallowed event goes no further.
+    PCBJAM_TOOL_DISPATCH pcbjamDispatch( *this, aEvent, aEvent.getCommandStr() );
 
-#ifdef __EMSCRIPTEN__
-    // pcbjam WASM addition (fork-on-edit, project-page 0006): a toolbar click, a
-    // menu choice and each action a key press tries leave a mark (ASKED_BY). It
-    // belongs to the first action event after it, whether that one runs or not.
-    const char* pcbjamAskedBy = pcbjamIsAction ? PCBJAM_EDITOR_EVENTS::TakeAskedBy() : nullptr;
-#endif
-
-    if( pcbjamIsAction && PCBJAM_READ_ONLY::IsReadOnly()
-            && !PCBJAM_READ_ONLY::IsActionAllowed( aEvent.getCommandStr() ) )
-    {
-#ifdef __EMSCRIPTEN__
-        // fork-on-edit: tell the page what was swallowed and who asked for it. The
-        // selection tool is looked up by name first: KiCad issues actions before the
-        // tools are registered, and the frame's accessor needs the tool.
-        PCBJAM_EDITOR_EVENTS::ActionBlocked( aEvent.getCommandStr(), pcbjamAskedBy,
-                                             FindTool( "common.InteractiveSelection" ) && GetToolHolder()
-                                                     && !GetToolHolder()->GetCurrentSelection().Empty() );
-#endif
+    if( pcbjamDispatch.Swallows() )
         return false;
-    }
-
-#ifdef __EMSCRIPTEN__
-    // pcbjam WASM addition (overlay-system): report every action to the page
-    // (window 'pcbjam:editor-event'), with the processEvent nesting depth so
-    // the page can tell user input (0) from actions a running tool issued.
-    static int s_pcbjamEventDepth = 0;
-
-    struct PCBJAM_EVENT_DEPTH
-    {
-        PCBJAM_EVENT_DEPTH() { ++s_pcbjamEventDepth; }
-        ~PCBJAM_EVENT_DEPTH() { --s_pcbjamEventDepth; }
-    } pcbjamDepthGuard;
-
-    if( aEvent.Category() == TC_COMMAND
-            && ( aEvent.Action() == TA_ACTION || aEvent.Action() == TA_ACTIVATE )
-            && !aEvent.getCommandStr().empty() )
-    {
-        PCBJAM_EDITOR_EVENTS::NotifyAction( aEvent.getCommandStr(), s_pcbjamEventDepth - 1 );
-    }
-#endif
 
     // First try to dispatch the action associated with the event if it is a key press event
-#ifdef __EMSCRIPTEN__
-    // pcbjam WASM addition (fork-on-edit): a key press can try several actions; what
-    // the gate swallowed of them is reported once, and only if none of them ran.
-    PCBJAM_EDITOR_EVENTS::KEY_PRESS pcbjamKeyPress( aEvent.Action() == TA_KEY_PRESSED );
-#endif
-
     bool handled = DispatchHotKey( aEvent );
-
-#ifdef __EMSCRIPTEN__
-    pcbjamKeyPress.Settle( handled );
-#endif
+    pcbjamDispatch.SettleHotKey( handled );
 
     if( !handled )
     {
