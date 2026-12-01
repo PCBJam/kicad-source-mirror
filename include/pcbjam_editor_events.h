@@ -136,8 +136,15 @@ KICOMMON_API void ActionBlocked( const std::string& aName, const char* aAskedBy,
 /** For a link or button of a dialog that runs an action itself and then goes on as if it had run
  *  (Find's "Show search panel" closes Find and moves the keyboard to the panel). When the read-only
  *  gate would swallow `aName`, this reports it like a blocked menu item and answers true: the
- *  caller returns and leaves its dialog as it is. False in a session that is not locked. */
+ *  click is then not passed on, and the dialog stays as it is. False in a session that is not
+ *  locked. */
 KICOMMON_API bool BlockedLink( const std::string& aName );
+
+/** Answer such links in a locked session, with no edit in the dialogs' own (upstream) files: a wx
+ *  event filter sees the click before the dialog's handler, and takes it when BlockedLink() says
+ *  so. The links it knows are listed in pcbjam_editor_events.cpp. Installed once, by the first
+ *  PCBJAM_READ_ONLY::Set( true ); does nothing in a native build. */
+KICOMMON_API void WatchLockedLinks();
 
 /** A frame rebuilt its toolbars (EDA_BASE_FRAME::RecreateToolbars): they are back in KiCad's
  *  default state. Called before control returns to the browser. */

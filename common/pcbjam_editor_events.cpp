@@ -8,6 +8,9 @@
 #include <cstring>
 #include <typeinfo>
 
+#include <wx/event.h>
+#include <wx/eventfilter.h>
+#include <wx/hyperlink.h>
 #include <wx/string.h>
 #include <wx/window.h>
 
@@ -274,6 +277,67 @@ bool BlockedLink( const std::string& aName )
 
     notifyBlocked( aName, "menu", false );
     return true;
+}
+
+
+#if defined( __EMSCRIPTEN__ )
+// fork-on-edit: the links BlockedLink() is for. Each one is the only link placed directly on
+// its dialog, and its handler runs `action` and then goes on whatever came of it.
+static const struct
+{
+    const char* dialog; ///< the class of the top-level window the link sits on
+    const char* action; ///< what the link's handler runs
+} s_lockedLinks[] = {
+    { "DIALOG_FIND", "common.Interactive.search" },     // pcbnew/dialogs/dialog_find.cpp
+    { "DIALOG_SCH_FIND", "common.Interactive.search" }, // eeschema/dialogs/dialog_sch_find.cpp
+};
+
+
+/// wx shows every event to the registered filters once, before any handler. A click on a link
+/// arrives as wxEVT_HYPERLINK with the link as its object (wxHyperlinkCtrlBase::SendEvent).
+class LOCKED_LINK_FILTER : public wxEventFilter
+{
+public:
+    int FilterEvent( wxEvent& aEvent ) override
+    {
+        if( aEvent.GetEventType() != wxEVT_HYPERLINK )
+            return Event_Skip;
+
+        wxHyperlinkCtrl* link = dynamic_cast<wxHyperlinkCtrl*>( aEvent.GetEventObject() );
+        wxWindow*        dialog = link ? link->GetParent() : nullptr;
+
+        if( !dialog || !dialog->IsTopLevel() || !link->IsShown() )
+            return Event_Skip;
+
+        const std::string cls = DynamicClassName( typeid( *dialog ) );
+
+        for( const auto& known : s_lockedLinks )
+        {
+            // Event_Processed: the dialog's handler does not run, and wx does not take the link
+            // for an unhandled one (it opens those in a browser). Never Event_Ignore here, which
+            // means just that. A session that is not locked is not touched: Event_Skip.
+            if( cls == known.dialog && BlockedLink( known.action ) )
+                return Event_Processed;
+        }
+
+        return Event_Skip;
+    }
+};
+#endif
+
+
+void WatchLockedLinks()
+{
+#if defined( __EMSCRIPTEN__ )
+    static LOCKED_LINK_FILTER* s_filter = nullptr;
+
+    if( !s_filter )
+    {
+        // Lives as long as the page: never removed, never freed.
+        s_filter = new LOCKED_LINK_FILTER();
+        wxEvtHandler::AddFilter( s_filter );
+    }
+#endif
 }
 
 

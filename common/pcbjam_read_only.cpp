@@ -1,6 +1,7 @@
 // pcbjam WASM addition — see pcbjam_read_only.h.
 
 #include <pcbjam_read_only.h>
+#include <pcbjam_editor_events.h>
 
 #include <atomic>
 #include <set>
@@ -15,6 +16,11 @@ static std::atomic<bool> g_readOnly{ false };
 void Set( bool aReadOnly )
 {
     g_readOnly.store( aReadOnly );
+
+    // fork-on-edit: from the first lock on, a link of a dialog that would run a swallowed
+    // action and then go on regardless is answered before the dialog sees the click.
+    if( aReadOnly )
+        PCBJAM_EDITOR_EVENTS::WatchLockedLinks();
 }
 
 
