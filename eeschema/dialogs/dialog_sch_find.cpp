@@ -26,6 +26,7 @@
 #include <tool/actions.h>
 #include <sch_edit_frame.h>
 #include <tools/sch_find_replace_tool.h>
+#include <pcbjam_editor_events.h>
 
 
 DIALOG_SCH_FIND::DIALOG_SCH_FIND( SCH_BASE_FRAME* aParent, SCH_SEARCH_DATA* aData,
@@ -177,6 +178,13 @@ void DIALOG_SCH_FIND::OnCharHook( wxKeyEvent& aEvent )
 void DIALOG_SCH_FIND::onShowSearchPanel( wxHyperlinkEvent& event )
 {
     wxCHECK2( m_frame->GetFrameType() == FRAME_SCH, /* void */ );
+
+#ifdef __EMSCRIPTEN__
+    // pcbjam (fork-on-edit): the search panel stays closed in a locked session. The
+    // link is then answered like a blocked menu item, and Find stays as it is.
+    if( PCBJAM_EDITOR_EVENTS::BlockedLink( ACTIONS::showSearch.GetName() ) )
+        return;
+#endif
 
     m_frame->GetToolManager()->RunAction( ACTIONS::showSearch );
 

@@ -1,16 +1,21 @@
 // pcbjam WASM addition — see pcbjam_editor_events.h.
 
 #include <pcbjam_editor_events.h>
+#include <pcbjam_read_only.h>
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <typeinfo>
 
 #include <wx/string.h>
 #include <wx/window.h>
 
+#if defined( __EMSCRIPTEN__ ) || defined( __GNUG__ )
+#include <cxxabi.h> // DynamicClassName() demangles on every such compiler, native ones too
+#endif
+
 #if defined( __EMSCRIPTEN__ )
-#include <cxxabi.h>
 #include <emscripten.h>
 #endif
 
@@ -143,6 +148,132 @@ void NotifyCheckFinished( const std::string& aKind, int aErrors, int aWarnings, 
     (void) aWarnings;
     (void) aUnconnected;
 #endif
+}
+
+
+// fork-on-edit: see the header. The UI runs on one thread, so plain statics do.
+static const char* s_askedBy = nullptr;
+static KEY_PRESS*  s_keyPress = nullptr;
+
+
+ASKED_BY::ASKED_BY( const char* aSource ) :
+        m_previous( s_askedBy )
+{
+    s_askedBy = aSource;
+}
+
+
+ASKED_BY::~ASKED_BY()
+{
+    s_askedBy = m_previous;
+}
+
+
+const char* TakeAskedBy()
+{
+    const char* source = s_askedBy;
+    s_askedBy = nullptr;
+    return source;
+}
+
+
+static void notifyBlocked( const std::string& aName, const char* aSource, bool aHasSelection )
+{
+#if defined( __EMSCRIPTEN__ )
+    EM_ASM(
+            {
+                try
+                {
+                    window.dispatchEvent( new CustomEvent( 'pcbjam:editor-event', {
+                        detail : {
+                            type : 'blocked',
+                            name : UTF8ToString( $0 ),
+                            source : UTF8ToString( $1 ),
+                            hasSelection : !!$2
+                        }
+                    } ) );
+                }
+                catch( e )
+                {
+                    console.error( 'pcbjam:editor-event blocked', e );
+                }
+            },
+            aName.c_str(), aSource, aHasSelection ? 1 : 0 );
+#else
+    (void) aName;
+    (void) aSource;
+    (void) aHasSelection;
+#endif
+}
+
+
+KEY_PRESS::KEY_PRESS( bool aIsKeyPress ) :
+        m_active( aIsKeyPress ),
+        m_previous( s_keyPress )
+{
+    if( m_active )
+        s_keyPress = this;
+}
+
+
+KEY_PRESS::~KEY_PRESS()
+{
+    leave();
+}
+
+
+void KEY_PRESS::leave()
+{
+    if( m_active )
+    {
+        s_keyPress = m_previous;
+        m_active = false;
+    }
+}
+
+
+void KEY_PRESS::Blocked( const std::string& aName, bool aHasSelection )
+{
+    m_blocked.emplace_back( aName, aHasSelection );
+}
+
+
+void KEY_PRESS::Settle( bool aHandled )
+{
+    const bool report = m_active && !aHandled;
+
+    // Left before the report: whatever the tools do with the key afterwards is not this press.
+    leave();
+
+    if( report )
+    {
+        for( const auto& [name, hasSelection] : m_blocked )
+            notifyBlocked( name, "hotkey", hasSelection );
+    }
+
+    m_blocked.clear();
+}
+
+
+void ActionBlocked( const std::string& aName, const char* aAskedBy, bool aHasSelection )
+{
+    if( aAskedBy && s_keyPress && std::strcmp( aAskedBy, "hotkey" ) == 0 )
+    {
+        s_keyPress->Blocked( aName, aHasSelection );
+        return;
+    }
+
+    notifyBlocked( aName, aAskedBy ? aAskedBy : "none", aHasSelection );
+}
+
+
+bool BlockedLink( const std::string& aName )
+{
+    if( !PCBJAM_READ_ONLY::IsReadOnly() || PCBJAM_READ_ONLY::IsActionAllowed( aName ) )
+        return false;
+
+    notifyBlocked( aName, "menu", false );
+    return true;
 }
 
 

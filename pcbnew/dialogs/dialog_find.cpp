@@ -36,6 +36,7 @@
 #include <tool/tool_manager.h>
 #include <tools/pcb_actions.h>
 #include <wx/fdrepdlg.h>
+#include <pcbjam_editor_events.h>
 
 
 DIALOG_FIND::DIALOG_FIND( PCB_EDIT_FRAME *aFrame ) :
@@ -144,6 +145,13 @@ void DIALOG_FIND::onSearchAgainClick( wxCommandEvent& aEvent )
 
 void DIALOG_FIND::onShowSearchPanel( wxHyperlinkEvent& event )
 {
+#ifdef __EMSCRIPTEN__
+    // pcbjam (fork-on-edit): the search panel stays closed in a locked session. The
+    // link is then answered like a blocked menu item, and Find stays as it is.
+    if( PCBJAM_EDITOR_EVENTS::BlockedLink( ACTIONS::showSearch.GetName() ) )
+        return;
+#endif
+
     m_frame->GetToolManager()->RunAction( ACTIONS::showSearch );
 
     Show( false );

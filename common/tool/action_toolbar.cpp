@@ -40,6 +40,9 @@
 #include <tool/tool_event.h>
 #include <tool/tool_interactive.h>
 #include <tool/tool_manager.h>
+#ifdef __EMSCRIPTEN__
+#include <pcbjam_editor_events.h>
+#endif
 #include <tool/ui/toolbar_configuration.h>
 #include <tool/ui/toolbar_context_menu_registry.h>
 #include <widgets/bitmap_button.h>
@@ -805,6 +808,10 @@ void ACTION_TOOLBAR::onToolEvent( wxAuiToolBarEvent& aEvent )
 
             evt = next->MakeEvent();
             evt->SetHasPosition( false );
+#ifdef __EMSCRIPTEN__
+            // pcbjam WASM addition (fork-on-edit): the visitor clicked this button.
+            PCBJAM_EDITOR_EVENTS::ASKED_BY pcbjamAsked( "toolbar" );
+#endif
             m_toolManager->ProcessEvent( *evt );
             m_toolManager->GetToolHolder()->RefreshCanvas();
 
@@ -816,6 +823,10 @@ void ACTION_TOOLBAR::onToolEvent( wxAuiToolBarEvent& aEvent )
             // Dispatch a tool event
             evt = actionIt->second->MakeEvent();
             evt->SetHasPosition( false );
+#ifdef __EMSCRIPTEN__
+            // pcbjam WASM addition (fork-on-edit): the visitor clicked this button.
+            PCBJAM_EDITOR_EVENTS::ASKED_BY pcbjamAsked( "toolbar" );
+#endif
             m_toolManager->ProcessEvent( *evt );
             m_toolManager->GetToolHolder()->RefreshCanvas();
             handled = true;
@@ -984,6 +995,10 @@ void ACTION_TOOLBAR::onPaletteEvent( wxCommandEvent& aEvent )
         // Dispatch a tool event
         evt = action->MakeEvent();
         evt->SetHasPosition( false );
+#ifdef __EMSCRIPTEN__
+        // pcbjam WASM addition (fork-on-edit): the visitor clicked this palette button.
+        PCBJAM_EDITOR_EVENTS::ASKED_BY pcbjamAsked( "toolbar" );
+#endif
         m_toolManager->ProcessEvent( *evt );
         m_toolManager->GetToolHolder()->RefreshCanvas();
 

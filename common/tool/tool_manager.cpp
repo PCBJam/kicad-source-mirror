@@ -1215,12 +1215,28 @@ bool TOOL_MANAGER::processEvent( const TOOL_EVENT& aEvent )
     // RunAction calls (e.g. the selection tools' drag-to-move) land here via
     // doRunAction. In read-only mode swallow everything but the view-only
     // allowlist; raw key/mouse events (non-TC_COMMAND) pass through untouched.
-    if( PCBJAM_READ_ONLY::IsReadOnly()
-            && aEvent.Category() == TC_COMMAND
-            && ( aEvent.Action() == TA_ACTION || aEvent.Action() == TA_ACTIVATE
-                 || aEvent.Action() == TA_REACTIVATE )
+    const bool pcbjamIsAction = aEvent.Category() == TC_COMMAND
+                                && ( aEvent.Action() == TA_ACTION || aEvent.Action() == TA_ACTIVATE
+                                     || aEvent.Action() == TA_REACTIVATE );
+
+#ifdef __EMSCRIPTEN__
+    // pcbjam WASM addition (fork-on-edit, project-page 0006): a toolbar click, a
+    // menu choice and each action a key press tries leave a mark (ASKED_BY). It
+    // belongs to the first action event after it, whether that one runs or not.
+    const char* pcbjamAskedBy = pcbjamIsAction ? PCBJAM_EDITOR_EVENTS::TakeAskedBy() : nullptr;
+#endif
+
+    if( pcbjamIsAction && PCBJAM_READ_ONLY::IsReadOnly()
             && !PCBJAM_READ_ONLY::IsActionAllowed( aEvent.getCommandStr() ) )
     {
+#ifdef __EMSCRIPTEN__
+        // fork-on-edit: tell the page what was swallowed and who asked for it. The
+        // selection tool is looked up by name first: KiCad issues actions before the
+        // tools are registered, and the frame's accessor needs the tool.
+        PCBJAM_EDITOR_EVENTS::ActionBlocked( aEvent.getCommandStr(), pcbjamAskedBy,
+                                             FindTool( "common.InteractiveSelection" ) && GetToolHolder()
+                                                     && !GetToolHolder()->GetCurrentSelection().Empty() );
+#endif
         return false;
     }
 
@@ -1245,7 +1261,17 @@ bool TOOL_MANAGER::processEvent( const TOOL_EVENT& aEvent )
 #endif
 
     // First try to dispatch the action associated with the event if it is a key press event
+#ifdef __EMSCRIPTEN__
+    // pcbjam WASM addition (fork-on-edit): a key press can try several actions; what
+    // the gate swallowed of them is reported once, and only if none of them ran.
+    PCBJAM_EDITOR_EVENTS::KEY_PRESS pcbjamKeyPress( aEvent.Action() == TA_KEY_PRESSED );
+#endif
+
     bool handled = DispatchHotKey( aEvent );
+
+#ifdef __EMSCRIPTEN__
+    pcbjamKeyPress.Settle( handled );
+#endif
 
     if( !handled )
     {

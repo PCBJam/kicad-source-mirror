@@ -27,6 +27,9 @@
 #include <tool/action_manager.h>
 #include <tool/tool_action.h>
 #include <tool/tool_manager.h>
+#ifdef __EMSCRIPTEN__
+#include <pcbjam_editor_events.h>
+#endif
 #include <trace_helpers.h>
 #include <wx/log.h>
 
@@ -230,6 +233,11 @@ bool ACTION_MANAGER::RunHotKey( int aHotKey ) const
                     context->GetName(),
                     KeyNameFromKeyCode( aHotKey ) );
 
+#ifdef __EMSCRIPTEN__
+        // pcbjam WASM addition (fork-on-edit): the key press asked for this action.
+        PCBJAM_EDITOR_EVENTS::ASKED_BY pcbjamAsked( runAction ? "hotkey" : nullptr );
+#endif
+
         if( runAction )
             return m_toolMgr->RunAction( *context );
     }
@@ -247,6 +255,11 @@ bool ACTION_MANAGER::RunHotKey( int aHotKey ) const
                         runAction ? wxS( "Running" ) : wxS( "Not running" ),
                         act->GetName(),
                         KeyNameFromKeyCode( aHotKey ) );
+
+#ifdef __EMSCRIPTEN__
+            // pcbjam WASM addition (fork-on-edit): the key press asked for this action.
+            PCBJAM_EDITOR_EVENTS::ASKED_BY pcbjamAsked( runAction ? "hotkey" : nullptr );
+#endif
 
             if( runAction && m_toolMgr->RunAction( *act ) )
                 return true;

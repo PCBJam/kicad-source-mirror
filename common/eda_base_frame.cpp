@@ -62,6 +62,9 @@
 #include <tool/actions.h>
 #include <tool/common_control.h>
 #include <tool/tool_manager.h>
+#ifdef __EMSCRIPTEN__
+#include <pcbjam_editor_events.h>
+#endif
 #include <tool/tool_dispatcher.h>
 #include <tool/ui/toolbar_configuration.h>
 #include <trace_helpers.h>
@@ -847,6 +850,13 @@ void EDA_BASE_FRAME::RecreateToolbars()
 
         m_tbTopAux->ApplyConfiguration( tbConfig.value() );
     }
+
+#ifdef __EMSCRIPTEN__
+    // pcbjam WASM addition (fork-on-edit): rebuilt toolbars come back in KiCad's default
+    // state. The bindings put a viewer's layout back here, before control returns to the
+    // browser and a click can land on a rebuilt control.
+    PCBJAM_EDITOR_EVENTS::ToolbarsRecreated( this );
+#endif
 }
 
 

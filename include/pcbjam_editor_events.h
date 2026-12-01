@@ -21,11 +21,19 @@
 
 #include <string>
 #include <typeinfo>
+#include <utility>
+#include <vector>
 
 #include <kicommon.h>
 
 class wxWindow;
 class wxString;
+
+#ifdef __EMSCRIPTEN__
+/// fork-on-edit: implemented by the wasm bindings (kicad_editor_embind.cpp). Weak, so a build
+/// without the bindings links and does nothing, like pcbjam_progress_may_yield().
+extern "C" void pcbjam_toolbars_recreated( wxWindow* aFrame ) __attribute__(( weak ));
+#endif
 
 namespace PCBJAM_EDITOR_EVENTS
 {
@@ -57,6 +65,91 @@ KICOMMON_API void NotifyCheckFinished( const std::string& aKind, int aErrors, in
  *  shows (overlay-system 0006). */
 KICOMMON_API void NotifySimulation( bool aFinished, const std::string& aKind, bool aOk, int aPoints,
                                     const wxString& aTraces );
+
+/**
+ * fork-on-edit (project-page 0006): who asked for an action that the read-only gate swallowed.
+ *
+ * The gate (TOOL_MANAGER::processEvent) cannot tell the visitor's click from an action KiCad
+ * issues by itself (pluginsReload at startup, refreshPreview after an arrow key). So the places
+ * that turn the visitor's own input into an action open an ASKED_BY scope right before they
+ * dispatch it: a toolbar click, a chosen menu item, and each action a key press tries. The gate
+ * takes the mark with the first action event that reaches it. Whatever that action issues itself
+ * finds none, and the mark is gone when the scope ends, so it cannot stick to a later action.
+ */
+class KICOMMON_API ASKED_BY
+{
+public:
+    /** @param aSource "toolbar", "menu" or "hotkey" (a string literal); nullptr marks nothing. */
+    explicit ASKED_BY( const char* aSource );
+    ~ASKED_BY();
+
+    ASKED_BY( const ASKED_BY& ) = delete;
+    ASKED_BY& operator=( const ASKED_BY& ) = delete;
+
+private:
+    const char* m_previous;
+};
+
+/** The mark of the open ASKED_BY scope, taken once: the next call answers nullptr. */
+KICOMMON_API const char* TakeAskedBy();
+
+/**
+ * One key press, around TOOL_MANAGER's DispatchHotKey call. A key can be bound to several actions:
+ * ACTION_MANAGER::RunHotKey tries the next one when an action answers false, and a blocked action
+ * answers false. What was blocked is therefore collected and settled once per key press.
+ *
+ * Every blocked action of the key press is reported, not only the first. The editor binary holds
+ * both editors, and a key tries the other editor's action too: in the PCB editor "X" tries the
+ * schematic's "mirror" before "route a track", and "J" tries only the schematic's "place
+ * junction". The page tells the two apart by the names (proof 1 of project-page 0006).
+ */
+class KICOMMON_API KEY_PRESS
+{
+public:
+    explicit KEY_PRESS( bool aIsKeyPress );
+    ~KEY_PRESS();
+
+    KEY_PRESS( const KEY_PRESS& ) = delete;
+    KEY_PRESS& operator=( const KEY_PRESS& ) = delete;
+
+    /** The key press is dispatched: a report per blocked action, unless an action it tried ran. */
+    void Settle( bool aHandled );
+
+    /** For ActionBlocked: an action this key press tried was blocked. */
+    void Blocked( const std::string& aName, bool aHasSelection );
+
+private:
+    void leave();
+
+    bool                                       m_active;
+    KEY_PRESS*                                 m_previous;
+    std::vector<std::pair<std::string, bool>> m_blocked; ///< name, "something is selected"
+};
+
+/** The read-only gate swallowed the action `aName`. `aAskedBy` is what TakeAskedBy() answered for
+ *  its event; nullptr means nobody asked: KiCad itself, or a drag or double-click that a selection
+ *  tool turned into an action. Sends { type: "blocked", name, source, hasSelection } with source
+ *  "toolbar", "menu", "hotkey" or "none". A blocked hotkey is held back until its key press is
+ *  settled (KEY_PRESS). */
+KICOMMON_API void ActionBlocked( const std::string& aName, const char* aAskedBy, bool aHasSelection );
+
+/** For a link or button of a dialog that runs an action itself and then goes on as if it had run
+ *  (Find's "Show search panel" closes Find and moves the keyboard to the panel). When the read-only
+ *  gate would swallow `aName`, this reports it like a blocked menu item and answers true: the
+ *  caller returns and leaves its dialog as it is. False in a session that is not locked. */
+KICOMMON_API bool BlockedLink( const std::string& aName );
+
+/** A frame rebuilt its toolbars (EDA_BASE_FRAME::RecreateToolbars): they are back in KiCad's
+ *  default state. Called before control returns to the browser. */
+inline void ToolbarsRecreated( wxWindow* aFrame )
+{
+#ifdef __EMSCRIPTEN__
+    if( pcbjam_toolbars_recreated )
+        pcbjam_toolbars_recreated( aFrame );
+#else
+    (void) aFrame;
+#endif
+}
 
 /** The unqualified, demangled class name of a polymorphic object's dynamic
  *  type, e.g. "DIALOG_SYMBOL_CHOOSER". */
