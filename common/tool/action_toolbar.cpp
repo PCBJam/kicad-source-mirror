@@ -40,9 +40,6 @@
 #include <tool/tool_event.h>
 #include <tool/tool_interactive.h>
 #include <tool/tool_manager.h>
-#ifdef __EMSCRIPTEN__
-#include <pcbjam_editor_events.h>
-#endif
 #include <tool/ui/toolbar_configuration.h>
 #include <tool/ui/toolbar_context_menu_registry.h>
 #include <widgets/bitmap_button.h>
@@ -61,6 +58,9 @@
 #include <python_scripting.h>
 #endif
 #include <api/api_plugin_manager.h>
+#ifdef __EMSCRIPTEN__
+#include <pcbjam_editor_events.h>
+#endif
 
 
 ACTION_GROUP::ACTION_GROUP( const std::string_view& aName )
