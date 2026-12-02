@@ -66,7 +66,20 @@ private:
     bool m_swallowed = false;
 
 #ifdef __EMSCRIPTEN__
-    bool                                           m_counted = false; ///< in the nesting depth
+    /// Counts one processEvent call in the nesting depth for as long as it lives.
+    struct DEPTH
+    {
+        DEPTH();
+        ~DEPTH();
+
+        DEPTH( const DEPTH& ) = delete;
+        DEPTH& operator=( const DEPTH& ) = delete;
+    };
+
+    // Members end in reverse order: the key press scope first, then the depth. And as members
+    // they also end when the constructor is left by an exception, like the two locals that
+    // processEvent had before.
+    std::optional<DEPTH>                           m_depth;
     std::optional<PCBJAM_EDITOR_EVENTS::KEY_PRESS> m_keyPress;
 #endif
 };

@@ -14,6 +14,18 @@
 // How deep the processEvent calls that passed the gate are nested right now. One count for
 // every tool manager of the image; the UI runs on one thread.
 static int s_eventDepth = 0;
+
+
+PCBJAM_TOOL_DISPATCH::DEPTH::DEPTH()
+{
+    ++s_eventDepth;
+}
+
+
+PCBJAM_TOOL_DISPATCH::DEPTH::~DEPTH()
+{
+    --s_eventDepth;
+}
 #endif
 
 
@@ -48,8 +60,7 @@ PCBJAM_TOOL_DISPATCH::PCBJAM_TOOL_DISPATCH( TOOL_MANAGER& aManager, const TOOL_E
     }
 
 #ifdef __EMSCRIPTEN__
-    ++s_eventDepth;
-    m_counted = true;
+    m_depth.emplace();
 
     // TA_REACTIVATE and events without a name are not reported.
     if( aEvent.Category() == TC_COMMAND
@@ -67,16 +78,8 @@ PCBJAM_TOOL_DISPATCH::PCBJAM_TOOL_DISPATCH( TOOL_MANAGER& aManager, const TOOL_E
 }
 
 
-PCBJAM_TOOL_DISPATCH::~PCBJAM_TOOL_DISPATCH()
-{
-#ifdef __EMSCRIPTEN__
-    // The key press scope ends first (a no-op once it is settled), then the depth.
-    m_keyPress.reset();
-
-    if( m_counted )
-        --s_eventDepth;
-#endif
-}
+// The members do the work: the key press scope ends (a no-op once it is settled), then the depth.
+PCBJAM_TOOL_DISPATCH::~PCBJAM_TOOL_DISPATCH() = default;
 
 
 void PCBJAM_TOOL_DISPATCH::SettleHotKey( bool aHandled )
