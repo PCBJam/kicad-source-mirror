@@ -43,6 +43,7 @@
 
 #include <unordered_map>
 #include <memory>
+#include <vector>
 #include <wx/event.h>
 
 #ifndef CALLBACK
@@ -396,6 +397,30 @@ private:
 
     std::unique_ptr<GL_BITMAP_CACHE>            m_bitmapCache;
 
+    /**
+     * One image to draw. DrawBitmap() only records it; EndDrawing() draws each target's list
+     * in a pass of its own with the image shader (see drawBitmapPass()), because the shared
+     * vertex batches have no per-item texture and the targets share one depth buffer.
+     */
+    struct BITMAP_DRAW
+    {
+        GLuint texture;
+        float  alpha;
+        float  vertices[6 * 5];   ///< 2 triangles; x, y, z (world, transformed), u, v
+    };
+
+    std::vector<BITMAP_DRAW>  m_bitmapsMain;      ///< Images for the cached and non-cached targets
+    std::vector<BITMAP_DRAW>  m_bitmapsOverlay;   ///< Images for the overlay target
+
+    std::unique_ptr<SHADER>   m_bitmapShader;     ///< Draws one textured quad per image
+    GLuint                    m_bitmapVao;
+    GLuint                    m_bitmapVbo;
+    GLint                     ufm_bitmapMvp;
+    GLint                     ufm_bitmapAntialiasingOffset;
+    GLint                     ufm_bitmapImage;
+    GLint                     ufm_bitmapAlpha;
+    VECTOR2D                  m_antialiasingOffset; ///< As the main shader gets it this frame
+
     // Polygon tesselation
     GLUtesselator*                        m_tesselator;
     std::deque<std::shared_ptr<GLdouble>> m_tessIntersects;
@@ -605,6 +630,15 @@ private:
      * after the shader has been linked.
      */
     void setupShaderParameters();
+
+    /// Make (or remake, after the GL context was lost) the image shader, VAO and VBO.
+    bool ensureBitmapShader();
+
+    /// Delete the image shader, VAO and VBO. The context must be current.
+    void destroyBitmapShader();
+
+    /// Draw the recorded images of one target into the bound buffer, then clear the list.
+    void drawBitmapPass( std::vector<BITMAP_DRAW>& aList );
 
     /**
      * Basic OpenGL initialization and feature checks.

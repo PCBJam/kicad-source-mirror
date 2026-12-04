@@ -186,6 +186,14 @@ public:
 
     GLuint RequestBitmap( const BITMAP_BASE* aBitmap );
 
+    /**
+     * Called at the end of a frame. Within a frame the cache may grow past its limits (a
+     * texture requested in the frame is drawn in EndDrawing and must stay alive until then);
+     * here entries the frame did not use are dropped, least recently used first, until both
+     * limits hold again, and every entry may be evicted again in the next frame.
+     */
+    void EndFrame();
+
 private:
     struct CACHED_BITMAP
     {
@@ -193,6 +201,8 @@ private:
         int           w, h;
         size_t        size;
         long long int accessTime;
+        bool          pinned = false; ///< Requested since the frame began: WEBGL_GAL draws it
+                                      ///< in EndDrawing, so it must not be deleted before.
     };
 
     GLuint cacheBitmap( const BITMAP_BASE* aBitmap );
@@ -203,7 +213,7 @@ private:
     std::map<const KIID, CACHED_BITMAP> m_bitmaps;
     std::list<KIID>                     m_cacheLru;
     size_t                              m_cacheSize;
-    std::list<GLuint>                   m_freedTextureIds;
+    GLint                               m_maxTextureSize = 0; ///< Of this cache's GL context
 };
 
 }; // namespace KIGFX
@@ -227,13 +237,13 @@ GLuint GL_BITMAP_CACHE::RequestBitmap( const BITMAP_BASE* aBitmap )
         if( glIsTexture( it->second.id ) )
         {
             it->second.accessTime = wxGetUTCTimeMillis().GetValue();
+            it->second.pinned = true;
             return it->second.id;
         }
         else
         {
             // Delete the invalid bitmap cache and its data
             glDeleteTextures( 1, &it->second.id );
-            m_freedTextureIds.emplace_back( it->second.id );
 
             auto listIt = std::find( m_cacheLru.begin(), m_cacheLru.end(), it->first );
 
@@ -267,17 +277,26 @@ GLuint GL_BITMAP_CACHE::cacheBitmap( const BITMAP_BASE* aBitmap )
     bmp.w = imgData.GetSize().x;
     bmp.h = imgData.GetSize().y;
 
-    GLuint textureID;
+    if( m_maxTextureSize == 0 )
+        glGetIntegerv( GL_MAX_TEXTURE_SIZE, &m_maxTextureSize );
 
-    if( m_freedTextureIds.empty() )
-    {
-        glGenTextures( 1, &textureID );
-    }
-    else
-    {
-        textureID = m_freedTextureIds.front();
-        m_freedTextureIds.pop_front();
-    }
+    if( bmp.w > m_maxTextureSize || bmp.h > m_maxTextureSize )
+        return std::numeric_limits< GLuint >::max();
+
+    // The upload binds the new texture on unit 0 and changes the unpack alignment; the
+    // caller's state is put back afterwards (DrawBitmap runs in the middle of a frame).
+    GLint prevActiveTexture = GL_TEXTURE0;
+    GLint prevTexture = 0;
+    GLint prevAlignment = 4;
+    glGetIntegerv( GL_ACTIVE_TEXTURE, &prevActiveTexture );
+    glActiveTexture( GL_TEXTURE0 );
+    glGetIntegerv( GL_TEXTURE_BINDING_2D, &prevTexture );
+    glGetIntegerv( GL_UNPACK_ALIGNMENT, &prevAlignment );
+
+    // Always a new name: in WebGL a deleted texture name is gone, so binding a reused one
+    // binds nothing (Emscripten drops it from its table on glDeleteTextures).
+    GLuint textureID;
+    glGenTextures( 1, &textureID );
 
     glPixelStorei( GL_UNPACK_ALIGNMENT, 1 );
 
@@ -341,11 +360,18 @@ GLuint GL_BITMAP_CACHE::cacheBitmap( const BITMAP_BASE* aBitmap )
 
     glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
     glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+    glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+    glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+
+    glBindTexture( GL_TEXTURE_2D, prevTexture );
+    glPixelStorei( GL_UNPACK_ALIGNMENT, prevAlignment );
+    glActiveTexture( prevActiveTexture );
 
     long long currentTime = wxGetUTCTimeMillis().GetValue();
 
     bmp.id = textureID;
     bmp.accessTime = currentTime;
+    bmp.pinned = true;
 
 #ifndef DISABLE_BITMAP_CACHE
     if( ( m_cacheLru.size() + 1 > m_cacheMaxElements || m_cacheSize + bmp.size > m_cacheMaxSize )
@@ -354,12 +380,13 @@ GLuint GL_BITMAP_CACHE::cacheBitmap( const BITMAP_BASE* aBitmap )
         KIID toRemove( 0 );
         auto toRemoveLru = m_cacheLru.end();
 
-        // Remove entries accessed > 1s ago first
+        // Remove entries accessed > 1s ago first. Never one requested in this frame: its
+        // texture is drawn in EndDrawing.
         for( const auto& [kiid, cachedBmp] : m_bitmaps )
         {
             const int cacheTimeoutMillis = 1000L;
 
-            if( currentTime - cachedBmp.accessTime > cacheTimeoutMillis )
+            if( !cachedBmp.pinned && currentTime - cachedBmp.accessTime > cacheTimeoutMillis )
             {
                 toRemove = kiid;
                 toRemoveLru = std::find( m_cacheLru.begin(), m_cacheLru.end(), toRemove );
@@ -367,23 +394,31 @@ GLuint GL_BITMAP_CACHE::cacheBitmap( const BITMAP_BASE* aBitmap )
             }
         }
 
-        // Otherwise, remove the latest entry (it's less likely to be needed soon)
+        // Otherwise, remove the latest entry not used in this frame (it's less likely to be
+        // needed soon). With every entry in use, the cache grows past its limit for this frame.
         if( toRemove == niluuid )
         {
-            toRemoveLru = m_cacheLru.end();
-            toRemoveLru--;
-
-            toRemove = *toRemoveLru;
+            for( auto it = m_cacheLru.rbegin(); it != m_cacheLru.rend(); ++it )
+            {
+                if( !m_bitmaps.at( *it ).pinned )
+                {
+                    toRemove = *it;
+                    toRemoveLru = std::prev( it.base() );
+                    break;
+                }
+            }
         }
 
-        CACHED_BITMAP& cachedBitmap = m_bitmaps[toRemove];
+        if( toRemove != niluuid )
+        {
+            CACHED_BITMAP& cachedBitmap = m_bitmaps[toRemove];
 
-        m_cacheSize -= cachedBitmap.size;
-        glDeleteTextures( 1, &cachedBitmap.id );
-        m_freedTextureIds.emplace_back( cachedBitmap.id );
+            m_cacheSize -= cachedBitmap.size;
+            glDeleteTextures( 1, &cachedBitmap.id );
 
-        m_bitmaps.erase( toRemove );
-        m_cacheLru.erase( toRemoveLru );
+            m_bitmaps.erase( toRemove );
+            m_cacheLru.erase( toRemoveLru );
+        }
     }
 
     m_cacheLru.emplace_back( aBitmap->GetImageID() );
@@ -392,6 +427,42 @@ GLuint GL_BITMAP_CACHE::cacheBitmap( const BITMAP_BASE* aBitmap )
 #endif
 
     return textureID;
+}
+
+
+void GL_BITMAP_CACHE::EndFrame()
+{
+#ifndef DISABLE_BITMAP_CACHE
+    while( m_cacheLru.size() > m_cacheMaxElements || m_cacheSize > m_cacheMaxSize )
+    {
+        auto victim = m_bitmaps.end();
+
+        for( auto it = m_bitmaps.begin(); it != m_bitmaps.end(); ++it )
+        {
+            if( !it->second.pinned
+                && ( victim == m_bitmaps.end()
+                     || it->second.accessTime < victim->second.accessTime ) )
+            {
+                victim = it;
+            }
+        }
+
+        if( victim == m_bitmaps.end() )
+            break; // every entry was drawn in this frame: keep them for the next one
+
+        auto lruIt = std::find( m_cacheLru.begin(), m_cacheLru.end(), victim->first );
+
+        if( lruIt != m_cacheLru.end() )
+            m_cacheLru.erase( lruIt );
+
+        m_cacheSize -= victim->second.size;
+        glDeleteTextures( 1, &victim->second.id );
+        m_bitmaps.erase( victim );
+    }
+#endif
+
+    for( auto& [kiid, cachedBmp] : m_bitmaps )
+        cachedBmp.pinned = false;
 }
 
 
@@ -507,6 +578,13 @@ WEBGL_GAL::WEBGL_GAL( const KIGFX::VC_SETTINGS& aVcSettings, GAL_DISPLAY_OPTIONS
     ufm_fontTexture = -1;
     ufm_fontTextureWidth = -1;
     m_swapInterval  = 0;
+
+    m_bitmapVao = 0;
+    m_bitmapVbo = 0;
+    ufm_bitmapMvp = -1;
+    ufm_bitmapAntialiasingOffset = -1;
+    ufm_bitmapImage = -1;
+    ufm_bitmapAlpha = -1;
 }
 
 
@@ -520,6 +598,7 @@ WEBGL_GAL::~WEBGL_GAL()
     glFlush();
     gluDeleteTess( m_tesselator );
     ClearCache();
+    destroyBitmapShader();
 
     delete m_compositor;
 
@@ -730,6 +809,8 @@ void WEBGL_GAL::BeginDrawing()
     m_nonCachedManager->Clear();
     m_overlayManager->Clear();
     m_tempManager->Clear();
+    m_bitmapsMain.clear();
+    m_bitmapsOverlay.clear();
 
     m_cachedManager->BeginDrawing();
     m_nonCachedManager->BeginDrawing();
@@ -784,6 +865,7 @@ void WEBGL_GAL::BeginDrawing()
     renderingOffset.x *= screenPixelSize.x;
     renderingOffset.y *= screenPixelSize.y;
     m_shader->SetParameter( ufm_antialiasingOffset, renderingOffset );
+    m_antialiasingOffset = renderingOffset;
     m_shader->SetParameter( ufm_minLinePixelWidth, GetMinLineWidth() );
     m_shader->SetParameter( ufm_modelViewProjectionMatrix, m_mvpMatrix );
     m_shader->Deactivate();
@@ -831,6 +913,10 @@ void WEBGL_GAL::EndDrawing()
     // Cached & non-cached containers are rendered to the same buffer
     m_compositor->SetBuffer( m_mainBuffer );
 
+    // Images first: upstream draws them while the view is redrawn, before the batches below
+    // are flushed, so items on layers in front of them are drawn over them.
+    drawBitmapPass( m_bitmapsMain );
+
     cntEndNoncached.Start();
     m_nonCachedManager->EndDrawing();
     cntEndNoncached.Stop();
@@ -843,6 +929,10 @@ void WEBGL_GAL::EndDrawing()
     // Overlay container is rendered to a different buffer
     if( m_overlayBuffer )
         m_compositor->SetBuffer( m_overlayBuffer );
+
+    // Preview images only after both main batches: all targets share one depth buffer, and
+    // an image's depth written earlier would hide main items.
+    drawBitmapPass( m_bitmapsOverlay );
 
     m_overlayManager->EndDrawing();
     cntEndOverlay.Stop();
@@ -866,6 +956,8 @@ void WEBGL_GAL::EndDrawing()
     cntSwap.Start();
     SwapBuffers();
     cntSwap.Stop();
+
+    m_bitmapCache->EndFrame();
 
     cntTotal.Stop();
 
@@ -1626,6 +1718,9 @@ void WEBGL_GAL::DrawCurve( const VECTOR2D& aStartPoint, const VECTOR2D& aControl
 
 void WEBGL_GAL::DrawBitmap( const BITMAP_BASE& aBitmap, double alphaBlend )
 {
+    // The image is not put into the vertex batches: their shader has no texture per item (the
+    // old code sampled the bitmap font atlas, which drew a sheet of letters). It is recorded
+    // here and drawn in EndDrawing by drawBitmapPass() with a shader of its own.
     GLfloat alpha = std::clamp( alphaBlend, 0.0, 1.0 );
 
     // We have to calculate the pixel size in users units to draw the image.
@@ -1634,91 +1729,283 @@ void WEBGL_GAL::DrawBitmap( const BITMAP_BASE& aBitmap, double alphaBlend )
     double w = (double) aBitmap.GetSizePixels().x * scale;
     double h = (double) aBitmap.GetSizePixels().y * scale;
 
-    auto texture_id = m_bitmapCache->RequestBitmap( &aBitmap );
+    // Corners as OPENGL_GAL::DrawBitmap places them: two opposite corners through the
+    // painter's transformation without its translation, then the translation.
+    const glm::mat4& xform = m_currentManager->GetTransformation();
+    glm::vec4        v0 = xform * glm::vec4( -w / 2, -h / 2, 0.0, 0.0 );
+    glm::vec4        v1 = xform * glm::vec4( w / 2, h / 2, 0.0, 0.0 );
+    glm::vec4        trans = xform[3];
 
-    if( !glIsTexture( texture_id ) ) // ensure the bitmap texture is still valid
+    // Images on the temp (diff) target are not drawn: no editor puts one there (GerbView's
+    // diff layers are cached, see the plan), and a pass of its own would need the temp
+    // buffer bound and kept off the shared depth buffer.
+    if( m_currentTarget == TARGET_TEMP )
         return;
 
-    // Compute texture coordinates with mirroring
-    float texStartX = aBitmap.IsMirroredX() ? 1.0f : 0.0f;
-    float texEndX   = aBitmap.IsMirroredX() ? 0.0f : 1.0f;
-    float texStartY = aBitmap.IsMirroredY() ? 1.0f : 0.0f;
-    float texEndY   = aBitmap.IsMirroredY() ? 0.0f : 1.0f;
+    // Resolve the texture now: the BITMAP_BASE may be gone by EndDrawing.
+    GLuint texture = m_bitmapCache->RequestBitmap( &aBitmap );
 
-    // Handle rotation by rotating texture coordinates around center (0.5, 0.5)
+    if( !glIsTexture( texture ) ) // ensure the bitmap texture is still valid
+        return;
+
+    // Texture coordinates of the corners top-left, top-right, bottom-right, bottom-left, with
+    // mirroring, then turned about the middle as upstream's texture matrix does. Each pair is
+    // turned once: the old code turned shared variables in place, so later corners used
+    // already turned values and a 90 degree image came out scrambled.
+    float startX = aBitmap.IsMirroredX() ? 1.0f : 0.0f;
+    float endX = aBitmap.IsMirroredX() ? 0.0f : 1.0f;
+    float startY = aBitmap.IsMirroredY() ? 1.0f : 0.0f;
+    float endY = aBitmap.IsMirroredY() ? 0.0f : 1.0f;
+
+    float uv[4][2] = { { startX, startY }, { endX, startY }, { endX, endY }, { startX, endY } };
     double rotRad = aBitmap.Rotation().AsRadians();
+
     if( std::abs( rotRad ) > 0.001 )
     {
-        auto rotateTexCoord = [rotRad]( float& u, float& v )
+        float cosR = static_cast<float>( cos( rotRad ) );
+        float sinR = static_cast<float>( sin( rotRad ) );
+
+        for( float* t : uv )
         {
-            float cu = u - 0.5f;
-            float cv = v - 0.5f;
-            float cosR = static_cast<float>( cos( rotRad ) );
-            float sinR = static_cast<float>( sin( rotRad ) );
-            u = cu * cosR - cv * sinR + 0.5f;
-            v = cu * sinR + cv * cosR + 0.5f;
-        };
-        rotateTexCoord( texStartX, texStartY );
-        rotateTexCoord( texEndX, texStartY );
-        rotateTexCoord( texEndX, texEndY );
-        rotateTexCoord( texStartX, texEndY );
+            float cu = t[0] - 0.5f;
+            float cv = t[1] - 0.5f;
+            t[0] = cu * cosR - cv * sinR + 0.5f;
+            t[1] = cu * sinR + cv * cosR + 0.5f;
+        }
     }
 
-    // Bind the bitmap texture
+    const float xy[4][2] = { { (float) ( v0.x + trans.x ), (float) ( v0.y + trans.y ) },
+                             { (float) ( v1.x + trans.x ), (float) ( v0.y + trans.y ) },
+                             { (float) ( v1.x + trans.x ), (float) ( v1.y + trans.y ) },
+                             { (float) ( v0.x + trans.x ), (float) ( v1.y + trans.y ) } };
+    const float z = (float) ( m_layerDepth + trans.z );
+
+    BITMAP_DRAW cmd;
+    cmd.texture = texture;
+    cmd.alpha = alpha;
+
+    // Two triangles: top-left, top-right, bottom-left; top-right, bottom-right, bottom-left
+    static const int corners[6] = { 0, 1, 3, 1, 2, 3 };
+
+    for( int i = 0; i < 6; ++i )
+    {
+        float* v = &cmd.vertices[i * 5];
+        v[0] = xy[corners[i]][0];
+        v[1] = xy[corners[i]][1];
+        v[2] = z;
+        v[3] = uv[corners[i]][0];
+        v[4] = uv[corners[i]][1];
+    }
+
+    if( m_currentTarget == TARGET_OVERLAY )
+        m_bitmapsOverlay.push_back( cmd );
+    else
+        m_bitmapsMain.push_back( cmd );
+}
+
+
+static const char* const BITMAP_VERTEX_SHADER =
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "\n"
+        "uniform mat4 u_modelViewProjectionMatrix;\n"
+        "uniform vec2 u_antialiasingOffset;\n"
+        "\n"
+        "layout(location = 0) in vec3 a_position;\n"
+        "layout(location = 1) in vec2 a_texCoord;\n"
+        "\n"
+        "out highp vec2 v_texCoord;\n"
+        "\n"
+        "void main()\n"
+        "{\n"
+        "    gl_Position = u_modelViewProjectionMatrix * vec4( a_position, 1.0 );\n"
+        "    gl_Position.xy += u_antialiasingOffset;\n" // as the main shader (kicad_vert.glsl)
+        "    v_texCoord = a_texCoord;\n"
+        "}\n";
+
+static const char* const BITMAP_FRAGMENT_SHADER =
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "\n"
+        "uniform sampler2D u_image;\n"
+        "uniform float u_alpha;\n"
+        "\n"
+        "in highp vec2 v_texCoord;\n"
+        "layout(location = 0) out vec4 fragColor;\n"
+        "\n"
+        "void main()\n"
+        "{\n"
+        "    vec4 c = texture( u_image, v_texCoord );\n"
+        "    c.a *= u_alpha;\n"
+        "\n"
+        "    if( c.a <= 0.01 )\n" // upstream's glAlphaFunc( GL_GREATER, 0.01f )
+        "        discard;\n"
+        "\n"
+        "    fragColor = c;\n"
+        "}\n";
+
+
+bool WEBGL_GAL::ensureBitmapShader()
+{
+    if( m_bitmapShader && m_bitmapShader->IsValid() && glIsVertexArray( m_bitmapVao )
+        && glIsBuffer( m_bitmapVbo ) )
+    {
+        return true;
+    }
+
+    // First use, or the GL context was lost. destroyBitmapShader() deletes only what is still
+    // alive; after a loss the glIs* checks fail and the old names are just forgotten.
+    destroyBitmapShader();
+
+    auto shader = std::make_unique<SHADER>();
+
+    try
+    {
+        if( !shader->LoadShaderFromStrings( SHADER_TYPE_VERTEX, BITMAP_VERTEX_SHADER )
+            || !shader->LoadShaderFromStrings( SHADER_TYPE_FRAGMENT, BITMAP_FRAGMENT_SHADER )
+            || !shader->Link() )
+        {
+            fprintf( stderr, "[GAL] image shader: compile or link failed, images not drawn\n" );
+            return false;
+        }
+
+        // AddParameter throws for a uniform it cannot find
+        ufm_bitmapMvp = shader->AddParameter( "u_modelViewProjectionMatrix" );
+        ufm_bitmapAntialiasingOffset = shader->AddParameter( "u_antialiasingOffset" );
+        ufm_bitmapImage = shader->AddParameter( "u_image" );
+        ufm_bitmapAlpha = shader->AddParameter( "u_alpha" );
+    }
+    catch( const std::exception& e )
+    {
+        fprintf( stderr, "[GAL] image shader: %s, images not drawn\n", e.what() );
+        return false;
+    }
+
+    m_bitmapShader = std::move( shader );
+
+    // Called from drawBitmapPass(), which restores the VAO and buffer bindings.
+    glGenVertexArrays( 1, &m_bitmapVao );
+    glGenBuffers( 1, &m_bitmapVbo );
+    glBindVertexArray( m_bitmapVao );
+    glBindBuffer( GL_ARRAY_BUFFER, m_bitmapVbo );
+    glBufferData( GL_ARRAY_BUFFER, sizeof( BITMAP_DRAW::vertices ), nullptr, GL_STREAM_DRAW );
+    glEnableVertexAttribArray( 0 );
+    glVertexAttribPointer( 0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof( float ), (const void*) 0 );
+    glEnableVertexAttribArray( 1 );
+    glVertexAttribPointer( 1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof( float ),
+                           (const void*) ( 3 * sizeof( float ) ) );
+
+    return true;
+}
+
+
+void WEBGL_GAL::destroyBitmapShader()
+{
+    m_bitmapShader.reset(); // SHADER deletes its program while it is still valid
+
+    if( m_bitmapVbo && glIsBuffer( m_bitmapVbo ) )
+        glDeleteBuffers( 1, &m_bitmapVbo );
+
+    if( m_bitmapVao && glIsVertexArray( m_bitmapVao ) )
+        glDeleteVertexArrays( 1, &m_bitmapVao );
+
+    m_bitmapVbo = 0;
+    m_bitmapVao = 0;
+}
+
+
+void WEBGL_GAL::drawBitmapPass( std::vector<BITMAP_DRAW>& aList )
+{
+    if( aList.empty() )
+        return;
+
+    // Everything this pass changes is put back at the end: the state at this point is not
+    // fixed (DrawGrid can leave the depth test off, for one).
+    GLint     prevProgram = 0;
+    GLint     prevVao = 0;
+    GLint     prevArrayBuffer = 0;
+    GLint     prevActiveTexture = GL_TEXTURE0;
+    GLint     prevTexture = 0;
+    GLint     prevDepthFunc = GL_LESS;
+    GLint     prevBlend[4] = { GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
+                               GL_ONE_MINUS_SRC_ALPHA };
+    GLboolean prevDepthMask = GL_TRUE;
+    GLboolean prevDepthTest = glIsEnabled( GL_DEPTH_TEST );
+    GLboolean prevBlendOn = glIsEnabled( GL_BLEND );
+
+    glGetIntegerv( GL_CURRENT_PROGRAM, &prevProgram );
+    glGetIntegerv( GL_VERTEX_ARRAY_BINDING, &prevVao );
+    glGetIntegerv( GL_ARRAY_BUFFER_BINDING, &prevArrayBuffer );
+    glGetIntegerv( GL_ACTIVE_TEXTURE, &prevActiveTexture );
     glActiveTexture( GL_TEXTURE0 );
-    glBindTexture( GL_TEXTURE_2D, texture_id );
+    glGetIntegerv( GL_TEXTURE_BINDING_2D, &prevTexture );
+    glGetIntegerv( GL_DEPTH_FUNC, &prevDepthFunc );
+    glGetBooleanv( GL_DEPTH_WRITEMASK, &prevDepthMask );
+    glGetIntegerv( GL_BLEND_SRC_RGB, &prevBlend[0] );
+    glGetIntegerv( GL_BLEND_DST_RGB, &prevBlend[1] );
+    glGetIntegerv( GL_BLEND_SRC_ALPHA, &prevBlend[2] );
+    glGetIntegerv( GL_BLEND_DST_ALPHA, &prevBlend[3] );
 
-    // Setup for drawing
-    glDepthFunc( GL_ALWAYS );
-    glEnable( GL_BLEND );
-    // Use separate blend functions for RGB and alpha (same as main initialization)
-    glBlendFuncSeparate( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
-                         GL_ONE, GL_ONE_MINUS_SRC_ALPHA );
+    if( ensureBitmapShader() )
+    {
+        m_bitmapShader->Use();
+        m_bitmapShader->SetParameter( ufm_bitmapMvp, m_mvpMatrix );
+        m_bitmapShader->SetParameter( ufm_bitmapAntialiasingOffset, m_antialiasingOffset );
+        m_bitmapShader->SetParameter( ufm_bitmapImage, 0 );
 
-    // Use the vertex manager to draw a textured quad (same pattern as DrawGlyph)
-    // The shader uses texture coordinates from SHADER_FONT parameters
-    m_currentManager->Reserve( 6 );
-    m_currentManager->Color( 1.0f, 1.0f, 1.0f, alpha );
+        glBindVertexArray( m_bitmapVao );
+        glBindBuffer( GL_ARRAY_BUFFER, m_bitmapVbo );
 
-    // Quad vertices: centered at origin, width w, height h
-    /* Quad layout:
-     * v0 (-w/2, -h/2)    v1 (w/2, -h/2)
-     *       +---------------+
-     *       |   /           |
-     *       |  /            |
-     *       | /             |
-     *       |/              |
-     *       +---------------+
-     * v2 (-w/2, h/2)     v3 (w/2, h/2)
-     */
+        // As OPENGL_GAL::DrawBitmap: drawn whatever is below, and a half-transparent image
+        // does not hide what is drawn after it
+        glEnable( GL_DEPTH_TEST );
+        glDepthFunc( GL_ALWAYS );
+        glEnable( GL_BLEND );
+        glBlendFuncSeparate( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
+                             GL_ONE_MINUS_SRC_ALPHA );
 
-    // Triangle 1: v0, v1, v2
-    m_currentManager->Shader( SHADER_FONT, texStartX, texStartY );
-    m_currentManager->Vertex( -w / 2, -h / 2, m_layerDepth );  // v0
+        for( const BITMAP_DRAW& cmd : aList )
+        {
+            if( !glIsTexture( cmd.texture ) ) // the cache was cleared since DrawBitmap
+                continue;
 
-    m_currentManager->Shader( SHADER_FONT, texEndX, texStartY );
-    m_currentManager->Vertex( w / 2, -h / 2, m_layerDepth );   // v1
-
-    m_currentManager->Shader( SHADER_FONT, texStartX, texEndY );
-    m_currentManager->Vertex( -w / 2, h / 2, m_layerDepth );   // v2
-
-    // Triangle 2: v1, v3, v2
-    m_currentManager->Shader( SHADER_FONT, texEndX, texStartY );
-    m_currentManager->Vertex( w / 2, -h / 2, m_layerDepth );   // v1
-
-    m_currentManager->Shader( SHADER_FONT, texEndX, texEndY );
-    m_currentManager->Vertex( w / 2, h / 2, m_layerDepth );    // v3
-
-    m_currentManager->Shader( SHADER_FONT, texStartX, texEndY );
-    m_currentManager->Vertex( -w / 2, h / 2, m_layerDepth );   // v2
-
-    // Note: texture unbinding and state restoration happens in EndDrawing
-
-    glDepthFunc( GL_LESS );
+            glDepthMask( cmd.alpha < 1.0f ? GL_FALSE : GL_TRUE );
+            glBindTexture( GL_TEXTURE_2D, cmd.texture );
+            m_bitmapShader->SetParameter( ufm_bitmapAlpha, cmd.alpha );
+            glBufferData( GL_ARRAY_BUFFER, sizeof( cmd.vertices ), cmd.vertices,
+                          GL_STREAM_DRAW );
+            glDrawArrays( GL_TRIANGLES, 0, 6 );
 
 #ifdef DISABLE_BITMAP_CACHE
-    glDeleteTextures( 1, &texture_id );
+            glDeleteTextures( 1, &cmd.texture );
 #endif
+        }
+
+        m_bitmapShader->Deactivate();
+    }
+
+    glBindTexture( GL_TEXTURE_2D, prevTexture );
+    glActiveTexture( prevActiveTexture );
+    glBindVertexArray( prevVao );
+    glBindBuffer( GL_ARRAY_BUFFER, prevArrayBuffer );
+    glUseProgram( prevProgram );
+
+    if( prevDepthTest )
+        glEnable( GL_DEPTH_TEST );
+    else
+        glDisable( GL_DEPTH_TEST );
+
+    glDepthFunc( prevDepthFunc );
+    glDepthMask( prevDepthMask );
+
+    if( prevBlendOn )
+        glEnable( GL_BLEND );
+    else
+        glDisable( GL_BLEND );
+
+    glBlendFuncSeparate( prevBlend[0], prevBlend[1], prevBlend[2], prevBlend[3] );
+
+    aList.clear();
 }
 
 
