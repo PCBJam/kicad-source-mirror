@@ -50,10 +50,54 @@
 
 #include "board_netlist_updater.h"
 
+#ifdef __EMSCRIPTEN__
+// pcbjam (mcp 0006): without a frame (the headless kicad_tools CLI) footprints load and swap
+// through these, implemented by the CLI and absent in the editor.
+extern "C" FOOTPRINT* pcbjam_headless_load_footprint( const LIB_ID* aId ) __attribute__(( weak ));
+extern "C" void pcbjam_headless_exchange_footprint( FOOTPRINT* aExisting, FOOTPRINT* aNew,
+                                                    BOARD_COMMIT* aCommit ) __attribute__(( weak ));
+#endif
+
+static FOOTPRINT* loadFootprint( PCB_EDIT_FRAME* aFrame, const LIB_ID& aId )
+{
+    if( aFrame )
+        return aFrame->LoadFootprint( aId );
+
+#ifdef __EMSCRIPTEN__
+    if( pcbjam_headless_load_footprint )
+        return pcbjam_headless_load_footprint( &aId );
+#endif
+
+    return nullptr;
+}
+
 
 BOARD_NETLIST_UPDATER::BOARD_NETLIST_UPDATER( PCB_EDIT_FRAME* aFrame, BOARD* aBoard ) :
     m_frame( aFrame ),
     m_commit( aFrame ),
+    m_board( aBoard )
+{
+    m_reporter = &NULL_REPORTER::GetInstance();
+
+    m_deleteUnusedFootprints = false;
+    m_isDryRun = false;
+    m_replaceFootprints = true;
+    m_lookupByTimestamp = false;
+    m_transferGroups = false;
+    m_applyDesignBlockLayouts = false;
+    m_overrideLocks = false;
+    m_updateFields = false;
+    m_removeExtraFields = false;
+
+    m_warningCount = 0;
+    m_errorCount = 0;
+    m_newFootprintsCount = 0;
+}
+
+
+BOARD_NETLIST_UPDATER::BOARD_NETLIST_UPDATER( TOOL_MANAGER* aToolManager, BOARD* aBoard ) :
+    m_frame( nullptr ),
+    m_commit( aToolManager ),
     m_board( aBoard )
 {
     m_reporter = &NULL_REPORTER::GetInstance();
@@ -159,7 +203,7 @@ FOOTPRINT* BOARD_NETLIST_UPDATER::addNewFootprint( COMPONENT* aComponent, const 
         return nullptr;
     }
 
-    FOOTPRINT* footprint = m_frame->LoadFootprint( aFootprintId );
+    FOOTPRINT* footprint = loadFootprint( m_frame, aFootprintId );
 
     if( footprint == nullptr )
     {
@@ -188,7 +232,8 @@ FOOTPRINT* BOARD_NETLIST_UPDATER::addNewFootprint( COMPONENT* aComponent, const 
         for( PAD* pad : footprint->Pads() )
         {
             // Set the pads ratsnest settings to the global settings
-            pad->SetLocalRatsnestVisible( m_frame->GetPcbNewSettings()->m_Display.m_ShowGlobalRatsnest );
+            pad->SetLocalRatsnestVisible( m_frame ? m_frame->GetPcbNewSettings()->m_Display.m_ShowGlobalRatsnest
+                                                  : true );
 
             // Pads in the library all have orphaned nets.  Replace with Default.
             pad->SetNetCode( 0 );
@@ -324,7 +369,7 @@ FOOTPRINT* BOARD_NETLIST_UPDATER::replaceFootprint( NETLIST& aNetlist, FOOTPRINT
         return nullptr;
     }
 
-    FOOTPRINT* newFootprint = m_frame->LoadFootprint( aNewComponent->GetFPID() );
+    FOOTPRINT* newFootprint = loadFootprint( m_frame, aNewComponent->GetFPID() );
 
     if( newFootprint == nullptr )
     {
@@ -379,7 +424,12 @@ FOOTPRINT* BOARD_NETLIST_UPDATER::replaceFootprint( NETLIST& aNetlist, FOOTPRINT
              // Expand the footprint pad layers
              newFootprint->FixUpPadsForBoard( m_board );
 
-             m_frame->ExchangeFootprint( aFootprint, newFootprint, m_commit );
+             if( m_frame )
+                 m_frame->ExchangeFootprint( aFootprint, newFootprint, m_commit );
+#ifdef __EMSCRIPTEN__
+             else if( pcbjam_headless_exchange_footprint )
+                 pcbjam_headless_exchange_footprint( aFootprint, newFootprint, &m_commit );
+#endif
 
              msg.Printf( _( "Changed %s footprint from '%s' to '%s'."),
                          aFootprint->GetReference(),
@@ -1001,7 +1051,7 @@ bool BOARD_NETLIST_UPDATER::updateFootprintGroup( FOOTPRINT* aPcbFootprint,
             if( newGroup == nullptr )
             {
                 newGroup = new PCB_GROUP( m_board );
-                const_cast<KIID&>( newGroup->m_Uuid ) = newGroupKIID;
+                newGroup->SetUuid( newGroupKIID );
                 newGroup->SetName( aNetlistComponent->GetGroup()->name );
 
                 // Add the group to the board manually so we can find it by checking
@@ -1321,6 +1371,15 @@ bool BOARD_NETLIST_UPDATER::updateComponentUnits( FOOTPRINT* aFootprint, COMPONE
 }
 
 
+bool BOARD_NETLIST_UPDATER::fpidsEquivalent( const LIB_ID& aBoardFpid, const LIB_ID& aSchematicFpid )
+{
+    if( aSchematicFpid.IsLegacy() )
+        return aBoardFpid.GetLibItemName() == aSchematicFpid.GetLibItemName();
+
+    return aBoardFpid == aSchematicFpid;
+}
+
+
 void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
                                                     const std::vector<FOOTPRINT*>& aFootprints,
                                                     const LIB_ID& aBaseFpid )
@@ -1431,6 +1490,36 @@ void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
                     }
                 };
 
+        bool isBaseFootprint = fpidsEquivalent( footprint->GetFPID(), aBaseFpid );
+
+        // The footprint's own DNP flag before this pass forces the default-variant hiding below.
+        // The per-variant target for a footprint that IS the active choice must fall back to this
+        // original flag, not the forced one, so the active footprint stays populated.
+        const bool baseFootprintDnp = footprint->IsDNP();
+        bool       effectiveFootprintDnp = baseFootprintDnp;
+
+        // A footprint that is not the component's base footprint is DNP by default (it stands in
+        // only for the variants that select it).  This runs before the per-variant loop so the loop
+        // sees the correct effective DNP when deciding whether an explicit per-variant override is
+        // needed; otherwise a footprint kept populated for its own variant would not converge until
+        // a second netlist update.
+        if( !isBaseFootprint && !effectiveFootprintDnp )
+        {
+            msg.Printf( m_isDryRun ? _( "Add %s 'Do not place' fabrication attribute." )
+                                   : _( "Added %s 'Do not place' fabrication attribute." ),
+                        footprint->GetReference() );
+
+            m_reporter->Report( msg, RPT_SEVERITY_ACTION );
+
+            if( !m_isDryRun )
+                footprint->SetDNP( true );
+
+            // Track the forced DNP locally so the per-variant loop below sees the correct effective
+            // state even in dry run, where SetDNP() is intentionally not applied.
+            effectiveFootprintDnp = true;
+            changed = true;
+        }
+
         std::set<wxString> excessVariants;
 
         for( const auto& [variantName, _] : footprint->GetVariants() )
@@ -1444,17 +1533,40 @@ void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
             const FOOTPRINT_VARIANT* currentVariant = footprint->GetVariant( info.name );
 
             // Check if this footprint is the active one for this variant
-            bool isAssociatedFootprint = ( footprint->GetFPID() == info.variantFPID );
+            bool isAssociatedFootprint = fpidsEquivalent( footprint->GetFPID(), info.variantFPID );
 
-            // If this footprint is not active for this variant, it doesn't need variant info for it.
-            // Otherwise, apply explicit overrides from schematic, or reset to base footprint value.
-
+            // When multiple footprints share a RefDes (one per variant), a footprint that is not
+            // the active choice for this variant must be DNP for it so the 3D viewer and other
+            // consumers hide it.  The base footprint carries no global DNP flag, so it needs an
+            // explicit per-variant override; non-base footprints are already globally DNP above.
             if( !isAssociatedFootprint )
+            {
+                if( aFootprints.size() > 1 )
+                {
+                    excessVariants.erase( info.name );
+                    bool currentDnp = currentVariant ? currentVariant->GetDNP() : effectiveFootprintDnp;
+
+                    if( !currentDnp )
+                    {
+                        printAttributeMessage( true, _( "Do not place" ), info.name );
+
+                        if( !m_isDryRun )
+                        {
+                            if( FOOTPRINT_VARIANT* fpVariant = footprint->AddVariant( info.name ) )
+                                fpVariant->SetDNP( true );
+                        }
+
+                        m_reporter->Report( msg, RPT_SEVERITY_ACTION );
+                        changed = true;
+                    }
+                }
+
                 continue;
+            }
 
             excessVariants.erase( info.name );
-            bool targetDnp = variant.m_hasDnp ? variant.m_dnp : footprint->IsDNP();
-            bool currentDnp = currentVariant ? currentVariant->GetDNP() : footprint->IsDNP();
+            bool targetDnp = variant.m_hasDnp ? variant.m_dnp : baseFootprintDnp;
+            bool currentDnp = currentVariant ? currentVariant->GetDNP() : effectiveFootprintDnp;
 
             if( currentDnp != targetDnp )
             {
@@ -1588,24 +1700,6 @@ void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
             }
 
             m_reporter->Report( msg, RPT_SEVERITY_ACTION );
-            changed = true;
-        }
-
-        // For the default variant: if this footprint is not the base footprint
-        // it should be DNP by default
-        bool isBaseFootprint = ( footprint->GetFPID() == aBaseFpid );
-
-        if( !isBaseFootprint && !footprint->IsDNP() )
-        {
-            msg.Printf( m_isDryRun ? _( "Add %s 'Do not place' fabrication attribute." )
-                                   : _( "Added %s 'Do not place' fabrication attribute." ),
-                        footprint->GetReference() );
-
-            m_reporter->Report( msg, RPT_SEVERITY_ACTION );
-
-            if( !m_isDryRun )
-                footprint->SetDNP( true );
-
             changed = true;
         }
 
@@ -1901,6 +1995,49 @@ bool BOARD_NETLIST_UPDATER::updateGroups( NETLIST& aNetlist )
 
             m_reporter->Report( msg, RPT_SEVERITY_ACTION );
         }
+
+        // A group member may be another group's uuid (a nested group).  Restore that
+        // parent/child relationship on the board.
+        for( const KIID_PATH& member : netlistGroup->members )
+        {
+            if( member.empty() )
+                continue;
+
+            KIID memberGroupUuid =
+                    member.size() == 1 ? member.front() : KIID::FromName( std::string( member.AsString().ToUTF8() ) );
+
+            PCB_GROUP* childGroup = nullptr;
+
+            for( PCB_GROUP* candidate : m_board->Groups() )
+            {
+                if( candidate->m_Uuid == memberGroupUuid )
+                {
+                    childGroup = candidate;
+                    break;
+                }
+            }
+
+            if( !childGroup || childGroup == pcbGroup || childGroup->GetParentGroup() == pcbGroup )
+            {
+                continue;
+            }
+
+            if( m_isDryRun )
+            {
+                msg.Printf( _( "Add group '%s' to group '%s'." ), EscapeHTML( childGroup->GetName() ),
+                            EscapeHTML( pcbGroup->GetName() ) );
+            }
+            else
+            {
+                msg.Printf( _( "Added group '%s' to group '%s'." ), EscapeHTML( childGroup->GetName() ),
+                            EscapeHTML( pcbGroup->GetName() ) );
+                m_commit.Modify( pcbGroup->AsEdaItem(), nullptr, RECURSE_MODE::NO_RECURSE );
+                m_commit.Modify( childGroup->AsEdaItem(), nullptr, RECURSE_MODE::NO_RECURSE );
+                pcbGroup->AddItem( childGroup );
+            }
+
+            m_reporter->Report( msg, RPT_SEVERITY_ACTION );
+        }
     }
 
     return true;
@@ -2101,19 +2238,6 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
             addExpectedFpid( parsedId );
         }
 
-        // When the schematic-side FPID has no library nickname (legacy format like
-        // "DGG56" instead of "Package_SO:DGG56"), matching should compare only the
-        // footprint item name. Otherwise the board footprint (which always has a library
-        // nickname) will never match, causing perpetual "change footprint" notifications.
-        auto fpidMatches =
-                [&]( const LIB_ID& aBoardFpid, const LIB_ID& aExpectedFpid ) -> bool
-                {
-                    if( aExpectedFpid.IsLegacy() )
-                        return aBoardFpid.GetLibItemName() == aExpectedFpid.GetLibItemName();
-
-                    return aBoardFpid == aExpectedFpid;
-                };
-
         auto isExpectedFpid =
                 [&]( const LIB_ID& aFpid ) -> bool
                 {
@@ -2125,7 +2249,7 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
 
                     for( const LIB_ID& expected : expectedFpids )
                     {
-                        if( fpidMatches( aFpid, expected ) )
+                        if( fpidsEquivalent( aFpid, expected ) )
                             return true;
                     }
 
@@ -2140,7 +2264,7 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
                         if( usedFootprints.count( footprint ) )
                             continue;
 
-                        if( fpidMatches( footprint->GetFPID(), aFpid ) )
+                        if( fpidsEquivalent( footprint->GetFPID(), aFpid ) )
                             return footprint;
                     }
 
@@ -2183,6 +2307,21 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
             }
         }
 
+        if( !baseFootprint && !m_replaceFootprints )
+        {
+            for( FOOTPRINT* footprint : matchingFootprints )
+            {
+                if( usedFootprints.count( footprint ) )
+                    continue;
+
+                if( isExpectedFpid( footprint->GetFPID() ) )
+                    continue;
+
+                baseFootprint = footprint;
+                break;
+            }
+        }
+
         if( !baseFootprint && ( hasBaseFpid || expectedFpids.empty() ) )
             baseFootprint = addNewFootprint( component, baseFpid );
 
@@ -2195,7 +2334,10 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
 
         for( const LIB_ID& fpid : expectedFpids )
         {
-            if( fpid == baseFpid )
+            // Both IDs are schematic-derived, so either side may be legacy; compare in both
+            // directions so a bare base name and a qualified variant name for the same
+            // footprint are not split into a duplicate.
+            if( fpidsEquivalent( fpid, baseFpid ) || fpidsEquivalent( baseFpid, fpid ) )
                 continue;
 
             FOOTPRINT* footprint = takeMatchingFootprint( fpid );

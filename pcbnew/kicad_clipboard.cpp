@@ -367,10 +367,14 @@ void CLIPBOARD_IO::SaveSelection( const PCB_SELECTION& aSelected, bool isFootpri
 
                 PCB_TEXT* textItem = static_cast<PCB_TEXT*>( copy );
 
-                if( textItem->GetText() == wxT( "${VALUE}" ) )
-                    textItem->SetText( boardItem->GetParentFootprint()->GetValue() );
-                else if( textItem->GetText() == wxT( "${REFERENCE}" ) )
-                    textItem->SetText( boardItem->GetParentFootprint()->GetReference() );
+                // A text on the board itself has no footprint to take the value from
+                if( FOOTPRINT* parentFootprint = boardItem->GetParentFootprint() )
+                {
+                    if( textItem->GetText() == wxT( "${VALUE}" ) )
+                        textItem->SetText( parentFootprint->GetValue() );
+                    else if( textItem->GetText() == wxT( "${REFERENCE}" ) )
+                        textItem->SetText( parentFootprint->GetReference() );
+                }
             }
             else if( boardItem->Type() == PCB_GROUP_T )
             {

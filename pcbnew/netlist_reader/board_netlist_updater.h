@@ -34,8 +34,12 @@ class REPORTER;
 class NETLIST;
 class COMPONENT;
 class FOOTPRINT;
+class LIB_ID;
+class NETINFO_ITEM;
+class PAD;
 class PCB_EDIT_FRAME;
 class PCB_GROUP;
+class TOOL_MANAGER;
 
 #include <board_commit.h>
 
@@ -67,6 +71,11 @@ class BOARD_NETLIST_UPDATER
 {
 public:
     BOARD_NETLIST_UPDATER( PCB_EDIT_FRAME* aFrame, BOARD* aBoard );
+
+    /**
+     * Construct an updater without a board editor frame (headless), as KiCad master does.
+     */
+    BOARD_NETLIST_UPDATER( TOOL_MANAGER* aToolManager, BOARD* aBoard );
     ~BOARD_NETLIST_UPDATER();
 
     /**
@@ -78,6 +87,15 @@ public:
      * @return true if process was completed successfully
      */
     bool UpdateNetlist( NETLIST& aNetlist );
+
+    /**
+     * Compare a board footprint ID against a schematic-derived footprint ID, ignoring the
+     * library nickname when the schematic side uses a legacy bare footprint name.  A board
+     * footprint always carries a library nickname, so a strict equality test would never match
+     * a legacy schematic FPID and would wrongly treat the matching board footprint as a
+     * non-base variant (which gets flagged 'Do not place').
+     */
+    static bool fpidsEquivalent( const LIB_ID& aBoardFpid, const LIB_ID& aSchematicFpid );
 
     void SetReporter( REPORTER* aReporter ) { m_reporter = aReporter; }
 
