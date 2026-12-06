@@ -194,11 +194,13 @@ void GRID_CELL_LAYER_SELECTOR::BeginEdit( int aRow, int aCol, wxGrid* aGrid )
     LayerBox()->SetLayerSelection( m_value );
     LayerBox()->SetFocus();
 
-#ifdef __WXOSX_COCOA__
+#if defined( __WXOSX_COCOA__ ) || defined( __EMSCRIPTEN__ )
     // This is a work around for the combobox being simply dismissed when a
     // choice is made in it under OS X. The bug is almost certainly due to a
     // problem in focus events generation logic but it's not obvious to fix and
     // for now this at least allows one to use wxGrid.
+    // pcbjam (wasm): open the list on the first click too, as on macOS and as
+    // KiCad's other grid dropdowns do, instead of needing a second click.
     if( !LayerBox()->IsPopupShown() )
         LayerBox()->Popup();
 #endif
