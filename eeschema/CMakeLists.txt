@@ -671,8 +671,16 @@ endif()
 # converter path is SCH_IO_MGR::ConvertLibrary → sch_io readers/writers + the
 # symbol/item model; everything UI-, tool-, plot- and sim-shaped is unreachable.
 if( EMSCRIPTEN AND KICAD_SYM_CONVERTER_WASM )
+    # Kept back for kicad_tools --sim-inputs (pcbjam ai-chat 0031): the SPICE
+    # netlist emitter and the model code it reads the Sim.* fields with (models,
+    # model libraries, values, the generator and the parsers). No frame, dialog,
+    # plot or simulator TU. Picked before the filter below drops all of sim/.
+    set( EESCHEMA_SIM_INPUTS_SRCS ${EESCHEMA_SRCS} )
+    list( FILTER EESCHEMA_SIM_INPUTS_SRCS INCLUDE REGEX
+          "^(netlist_exporters/netlist_exporter_spice|sim/(sim_model|sim_library|sim_lib_mgr|sim_value|spice_generator|spice_library_parser|spice_model_parser|kibis/))" )
     list( FILTER EESCHEMA_SRCS EXCLUDE REGEX
           "^(dialogs|sim|tools|widgets|netlist_exporters|symbol_editor|sync_sheet_pin|import_gfx|api)/" )
+    list( APPEND EESCHEMA_SRCS ${EESCHEMA_SIM_INPUTS_SRCS} )
     list( REMOVE_ITEM EESCHEMA_SRCS
         annotate.cpp
         bom_plugins.cpp
