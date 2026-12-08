@@ -57,10 +57,14 @@ DIALOG_LIST_HOTKEYS::DIALOG_LIST_HOTKEYS( EDA_BASE_FRAME* aParent ):
     kiface->GetActions( m_hk_list->ActionsList() );
 
     kiface = Kiway().KiFACE( KIWAY::FACE_GERBVIEW );
-    kiface->GetActions( m_hk_list->ActionsList() );
+
+    if( kiface ) // pcbjam: null in a build without the Gerber viewer (the wasm editor)
+        kiface->GetActions( m_hk_list->ActionsList() );
 
     kiface = Kiway().KiFACE( KIWAY::FACE_PL_EDITOR );
-    kiface->GetActions( m_hk_list->ActionsList() );
+
+    if( kiface ) // pcbjam: null in a build without the drawing sheet editor (the wasm editor)
+        kiface->GetActions( m_hk_list->ActionsList() );
 
     // Update all of the action hotkeys. The process of loading the actions through
     // the KiFACE will only get us the default hotkeys

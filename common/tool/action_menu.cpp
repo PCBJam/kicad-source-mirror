@@ -41,6 +41,9 @@
 #include <tool/tool_event.h>
 #include <tool/tool_interactive.h>
 #include <tool/tool_manager.h>
+#ifdef __EMSCRIPTEN__
+#include <pcbjam_editor_events.h>
+#endif
 #include <trace_helpers.h>
 #include <textentry_tricks.h>
 #include <widgets/ui_common.h>
@@ -595,6 +598,11 @@ void ACTION_MENU::OnMenuEvent( wxMenuEvent& aEvent )
             evt->SetMousePosition( toolMgr->GetMousePosition() );
         }
 
+#ifdef __EMSCRIPTEN__
+        // pcbjam WASM addition (fork-on-edit): a chosen item is the visitor's own request;
+        // moving the pointer over an item is not.
+        PCBJAM_EDITOR_EVENTS::ASKED_BY pcbjamAsked( type == wxEVT_COMMAND_MENU_SELECTED ? "menu" : nullptr );
+#endif
         toolMgr->ProcessEvent( *evt );
     }
     else

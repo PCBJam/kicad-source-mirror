@@ -27,6 +27,7 @@
 #include <wx/event.h>
 #include <wx/tokenzr.h>
 #include <wx/clipbrd.h>
+#include <wx/combo.h>
 #include <wx/log.h>
 #include <wx/stc/stc.h>
 #include <widgets/grid_text_helpers.h>
@@ -491,13 +492,32 @@ void GRID_TRICKS::doPopupSelection( wxCommandEvent& event )
 }
 
 
+// The cell editor's dropdown list is open (a wxComboCtrl such as the layer selector).
+// Its Enter picks the highlighted item; the last-row Enter shortcut below must not
+// commit the cell (or add a row) before the list sees the key.
+static bool isEditorPopupShown( wxGrid* aGrid )
+{
+    if( !aGrid->IsCellEditControlShown() )
+        return false;
+
+    wxGridCellEditor* editor = aGrid->GetCellEditor( aGrid->GetGridCursorRow(),
+                                                     aGrid->GetGridCursorCol() );
+    wxComboCtrl*      combo = dynamic_cast<wxComboCtrl*>( editor->GetControl() );
+    bool              shown = combo && combo->IsPopupShown();
+
+    editor->DecRef();
+    return shown;
+}
+
+
 void GRID_TRICKS::onCharHook( wxKeyEvent& ev )
 {
     bool handled = false;
 
     if( ( ev.GetKeyCode() == WXK_RETURN || ev.GetKeyCode() == WXK_NUMPAD_ENTER )
         && ev.GetModifiers() == wxMOD_NONE
-        && m_grid->GetGridCursorRow() == m_grid->GetNumberRows() - 1 )
+        && m_grid->GetGridCursorRow() == m_grid->GetNumberRows() - 1
+        && !isEditorPopupShown( m_grid ) )
     {
         if( m_grid->IsCellEditControlShown() )
         {
@@ -940,7 +960,17 @@ void GRID_TRICKS::cutcopy( bool doCopy, bool doDelete )
                 // Do NOT allow clear of things that can take strings but aren't textEntries
                 // (ie: color swatches, textboxes, etc.).
                 if( isTextEntry( row, col ) && !isReadOnly( row, col ) )
+                {
+                    bool hadContent = !tbl->GetValue( row, col ).IsEmpty();
+
                     tbl->SetValue( row, col, wxEmptyString );
+
+                    if( hadContent )
+                    {
+                        wxGridEvent evt( m_grid->GetId(), wxEVT_GRID_CELL_CHANGED, m_grid, row, col );
+                        m_grid->GetEventHandler()->ProcessEvent( evt );
+                    }
+                }
             }
         }
     }

@@ -39,6 +39,7 @@
 
 #include <math/vector2wx.h>
 
+#include <pcbjam_tool_dispatch.h>
 #include <view/view.h>
 #include <view/view_controls.h>
 #include <eda_base_frame.h>
@@ -304,7 +305,11 @@ bool TOOL_MANAGER::doRunAction( const std::string& aActionName, bool aNow, const
 
     if( !action )
     {
-        wxASSERT_MSG( false, wxString::Format( "Could not find action %s.", aActionName ) );
+        // Names reaching this overload come from outside KiCad (the IPC API, plugins), so an
+        // unknown one is caller error to report, not an internal fault to assert on
+        wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER::doRunAction - no action named %s" ),
+                    aActionName );
+
         return false;
     }
 
@@ -778,6 +783,21 @@ bool TOOL_MANAGER::dispatchInternal( TOOL_EVENT& aEvent )
         // the tool state handler is waiting for events (i.e. called Wait() method)
         if( st && st->cofunc && st->pendingWait && st->waitEvents.Matches( aEvent ) )
         {
+            if( !st->cofunc->CanResume() )
+            {
+                // The coroutine's context died while parked (destroyed
+                // mid-wait): resuming would be refused, but the branch below
+                // would still consume the event and tear down the wait —
+                // swallowing it for every live tool behind us. Skip the
+                // corpse; the event flows on.
+                wxLogTrace( kicadTraceToolStack,
+                            wxS( "TOOL_MANAGER::dispatchInternal - tool %s wait context is "
+                                 "dead; skipping" ),
+                            st->theTool->GetName() );
+                ++it;
+                continue;
+            }
+
             if( !aEvent.FirstResponder() )
                 aEvent.SetFirstResponder( st->theTool );
 
@@ -917,10 +937,13 @@ void TOOL_MANAGER::DispatchContextMenu( const TOOL_EVENT& aEvent )
     // Don't open context menus if we're inside a yielding event loop such as a progress dialog.
     // Opening a popup menu during YieldFor creates a nested modal situation that can leave the
     // menu stuck and unresponsive, potentially locking up the entire UI on some platforms.
-    if( wxEventLoopBase* loop = wxEventLoopBase::GetActive() )
+    if( !aEvent.IsClick( BUT_RIGHT ) )
     {
-        if( loop->IsYielding() )
-            return;
+        if( wxEventLoopBase* loop = wxEventLoopBase::GetActive() )
+        {
+            if( loop->IsYielding() )
+                return;
+        }
     }
 
     for( TOOL_ID toolId : m_activeTools )
@@ -974,7 +997,10 @@ void TOOL_MANAGER::DispatchContextMenu( const TOOL_EVENT& aEvent )
         m_menuActive = true;
 
         if( wxWindow* frame = dynamic_cast<wxWindow*>( m_frame ) )
-            frame->PopupMenu( menu.get() );
+        {
+	    // By providing an explicit position, wx engages its screen clamp mechanism
+            frame->PopupMenu( menu.get(), frame->ScreenToClient( KIPLATFORM::UI::GetMousePosition() ) );
+        }
 
         // Warp the cursor if a menu item was selected
         if( menu->GetSelected() >= 0 )
@@ -1180,8 +1206,16 @@ bool TOOL_MANAGER::processEvent( const TOOL_EVENT& aEvent )
 {
     wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER::processEvent - %s" ), aEvent.Format() );
 
+    // pcbjam addition: the read-only gate, and what the page hears of actions and key
+    // presses, are in pcbjam_tool_dispatch.{h,cpp}. A swallowed event goes no further.
+    PCBJAM_TOOL_DISPATCH pcbjamDispatch( *this, aEvent, aEvent.getCommandStr() );
+
+    if( pcbjamDispatch.Swallows() )
+        return false;
+
     // First try to dispatch the action associated with the event if it is a key press event
     bool handled = DispatchHotKey( aEvent );
+    pcbjamDispatch.SettleHotKey( handled );
 
     if( !handled )
     {
